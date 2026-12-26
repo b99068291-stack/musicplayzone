@@ -1,27 +1,27 @@
+import time
 import logging
 import asyncio
 import os
 
 # المكتبات الخاصة بتليجرام
 from telegram import (
-    Update,
-    BotCommand,
-    BotCommandScopeChat,
-    MenuButtonCommands,
-    InlineKeyboardMarkup,
-    InlineKeyboardButton,
-    CopyTextButton,
+    Update, 
+    BotCommand, 
+    BotCommandScopeChat, 
+    MenuButtonCommands, 
+    InlineKeyboardMarkup, 
+    InlineKeyboardButton, 
+    CopyTextButton
 )
-from telegram.error import Conflict
 from telegram.ext import (
-    Application,
-    CommandHandler,
-    MessageHandler,
-    CallbackQueryHandler,
-    filters,
+    Application, 
+    CommandHandler, 
+    MessageHandler, 
+    CallbackQueryHandler, 
+    filters
 )
 
-# الاستدعاءات المحلية
+# الاستدعاءات المحلية (تأكد من وجود هذه الملفات في مشروعك)
 from core.config import TOKEN, LOCAL_API_URL
 import core.security as sec
 from database.connection import init_db
@@ -46,28 +46,45 @@ async def user_id(update: Update, context):
 
     await update.message.reply_text(
         f"🆔 ID: {user.id}\n👤 Username: {username}",
-        reply_markup=InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton("📋 Copy ID", copy_text=CopyTextButton(text=str(user.id)))],
-                [InlineKeyboardButton("👤 Copy User", copy_text=CopyTextButton(text=username))],
-            ]
-        ),
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("📋 Copy ID", copy_text=CopyTextButton(text=str(user.id)))],
+            [InlineKeyboardButton("👤 Copy User", copy_text=CopyTextButton(text=username))]
+        ])
     )
 
 
-async def error_handler(update: object, context):
-    if isinstance(context.error, Conflict):
-        logger.warning("⚠️ تعارض polling (Conflict): تأكد من ضبط متغير WEBHOOK_URL لتفعيل وضع Webhook.")
-        return
-    logger.error(f"حدث خطأ غير متوقع في البوت: {context.error}", exc_info=context.error)
+async def start_health_check_server():
+    """سيرفر ويب مدمج خفيف لتلبية فحص الجاهزية (Health Check) لمنصة Railway لضمان استقرار البوت 24 ساعة"""
+    port = int(os.environ.get("PORT", 8080))
+    
+    async def handle_client(reader, writer):
+        try:
+            data = await reader.read(1024)
+            # الرد المباشر بـ نجاح الفحص للحفاظ على استقرار الحاوية في السيرفر
+            response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"healthy\"}"
+            writer.write(response.encode('utf-8'))
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    try:
+        server = await asyncio.start_server(handle_client, "0.0.0.0", port)
+        logger.info(f"🌐 تم تشغيل سيرفر فحص الجاهزية بنجاح على البورت {port}")
+        async with server:
+            await server.serve_forever()
+    except Exception as e:
+        logger.error(f"Failed to start HTTP Server: {e}")
 
 
-async def setup_bot_runtime(app: Application):
+async def post_init(app: Application):
     user_commands = [
-        BotCommand("start", "بدء / Start"),
-        BotCommand("language", "تغيير اللغة / Toggle Language"),
+        BotCommand("start", "بدء / Start"), 
+        BotCommand("language", "تغيير اللغة / Toggle Language"), 
         BotCommand("links", "الروابط / Links"),
-        BotCommand("id", "المعرف / User ID"),
+        BotCommand("id", "المعرف / User ID")
     ]
     admin_commands = user_commands + [BotCommand("admin", "لوحة التحكم / Admin Panel")]
 
@@ -83,19 +100,24 @@ async def setup_bot_runtime(app: Application):
         # 2. الحفاظ على زر قائمة السلاش الافتراضي في الزاوية الداخلية دون تداخل
         await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
         logger.info("✅ تم تثبيت زر السلاش والمينيو الداخلي بنجاح.")
+
     except Exception as e:
         logger.warning(f"فشل تهيئة الأوامر: {e}")
 
-    # تشغيل مهمة مراقبة صحة يوتيوب في الخلفية
+    # تشغيل المهام الخلفية
     try:
-        return asyncio.create_task(youtube_health_monitor(app))
+        asyncio.create_task(youtube_health_monitor(app))
+        asyncio.create_task(start_health_check_server())
     except Exception as e:
         logger.error(f"فشل تشغيل المهام الخلفية: {e}")
-        return None
 
 
-def build_bot_application(use_webhook: bool = True) -> Application:
-    if not TOKEN:
+def main():
+    # تم نقل المؤقت إلى هنا ليعمل قبل أي عملية أخرى في النظام
+    logger.info("⏳ انتظار 10 ثوانٍ قبل بدء أي عملية في النظام...")
+    time.sleep(10)
+
+    if not TOKEN: 
         raise RuntimeError("المتغير البيئي TELEGRAM_TOKEN غير متوفر بالسيرفر!")
 
     # تهيئة قاعدة البيانات والملفات
@@ -103,15 +125,14 @@ def build_bot_application(use_webhook: bool = True) -> Application:
     sec.BANNED_USERS_CACHE = load_banned_users()
     _cleanup_old_downloads_sync()
 
-    # بناء البوت (إيقاف Updater عند استخدام Webhook لضمان عدم تشغيل Polling أبداً)
+    # بناء البوت
     builder = Application.builder().token(TOKEN)
     if LOCAL_API_URL:
         builder.base_url(LOCAL_API_URL)
-    if use_webhook:
-        builder.updater(None)
 
     app = (
-        builder.connect_timeout(30)
+        builder.post_init(post_init)
+        .connect_timeout(30)
         .read_timeout(120)
         .write_timeout(120)
         .pool_timeout(30)
@@ -127,16 +148,11 @@ def build_bot_application(use_webhook: bool = True) -> Application:
     app.add_handler(CommandHandler("admin", admin_panel))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_incoming_text))
     app.add_handler(CallbackQueryHandler(handle_callbacks))
-    app.add_error_handler(error_handler)
 
-    return app
-
-
-def main():
-    import uvicorn
-
-    port = int(os.environ.get("PORT", 8080))
-    uvicorn.run("web_app:app", host="0.0.0.0", port=port)
+    logger.info("🚀 تم تشغيل البوت بنظام الإدارة المؤسسية (Enterprise Control Center) بنجاح.")
+    
+    # تشغيل البوت
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 
 if __name__ == "__main__":
