@@ -5,9 +5,9 @@ FROM python:3.13-slim
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 
-# تحديث النظام وتثبيت FFmpeg والأدوات المساعدة بشكل إجباري
+# تحديث النظام وتثبيت FFmpeg و aria2 و Node.js (لمحرك yt-dlp EJS)
 RUN apt-get update && \
-    apt-get install -y ffmpeg aria2 && \
+    apt-get install -y ffmpeg aria2 nodejs && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
