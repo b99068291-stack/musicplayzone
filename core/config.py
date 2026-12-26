@@ -1,4 +1,5 @@
 import os
+import base64
 from pathlib import Path
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -40,3 +41,42 @@ HILLTOPADS_LINK = "https://bony-teaching.com/TwZD7z"
 
 # 🌟 الرابط المباشر الفعلي المستخرج من منصة Adsterra (تم تحديثه برابطك الفعلي)
 ADSTERRA_LINK = "https://www.effectivecpmnetwork.com/jgv39bh2p?key=8ffb7ed8cb605d90c6d07e1f7a698646"
+
+
+def load_cookies_from_env():
+    """إنشاء وتحديث ملف cookies.txt تلقائياً من متغير البيئة عند كل تشغيل أو إعادة نشر"""
+    raw_b64 = os.getenv("COOKIES_BASE64", "").strip()
+    raw_txt = os.getenv("COOKIES_TXT", "").strip()
+
+    if raw_b64:
+        try:
+            if (raw_b64.startswith('"') and raw_b64.endswith('"')) or (
+                raw_b64.startswith("'") and raw_b64.endswith("'")
+            ):
+                raw_b64 = raw_b64[1:-1].strip()
+            clean_b64 = "".join(raw_b64.split())
+            clean_b64 += "=" * (-len(clean_b64) % 4)
+            decoded_bytes = base64.b64decode(clean_b64)
+            COOKIES_FILE.parent.mkdir(parents=True, exist_ok=True)
+            COOKIES_FILE.write_bytes(decoded_bytes)
+            print(f"✅ تم تحميل ملف الكوكيز ({COOKIES_FILE}) من متغير COOKIES_BASE64 بنجاح.", flush=True)
+            return
+        except Exception as e:
+            print(f"❌ فشل فك تشفير COOKIES_BASE64: {e}", flush=True)
+
+    if raw_txt:
+        try:
+            if (raw_txt.startswith('"') and raw_txt.endswith('"')) or (
+                raw_txt.startswith("'") and raw_txt.endswith("'")
+            ):
+                raw_txt = raw_txt[1:-1]
+            if "\n" not in raw_txt and "\\n" in raw_txt:
+                raw_txt = raw_txt.replace("\\n", "\n").replace("\\t", "\t")
+            COOKIES_FILE.parent.mkdir(parents=True, exist_ok=True)
+            COOKIES_FILE.write_text(raw_txt, encoding="utf-8")
+            print(f"✅ تم تحميل ملف الكوكيز ({COOKIES_FILE}) من متغير COOKIES_TXT بنجاح.", flush=True)
+        except Exception as e:
+            print(f"❌ فشل كتابة COOKIES_TXT: {e}", flush=True)
+
+
+load_cookies_from_env()
