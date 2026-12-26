@@ -93,10 +93,12 @@ async def handle_incoming_text(update: Update, context: ContextTypes.DEFAULT_TYP
     
     # 1. تحديث ملف الكوكيز وحفظه دائماً في Firebase عند إرساله بواسطة الأدمن
     if getattr(update.message, "document", None) and is_admin(uid):
-        if update.message.document.file_name == "cookies.txt":
+        doc_name = (update.message.document.file_name or "").strip().lower()
+        if doc_name.endswith(".txt") and "cookie" in doc_name:
             from core.config import COOKIES_FILE
             import database.connection as db_conn
             new_file = await context.bot.get_file(update.message.document.file_id)
+            COOKIES_FILE.parent.mkdir(parents=True, exist_ok=True)
             await new_file.download_to_drive(COOKIES_FILE)
             if db_conn.db is not None:
                 try:
