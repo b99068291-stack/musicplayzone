@@ -1,5 +1,5 @@
 [phases.setup]
-nixPkgs = ["python313", "ffmpeg", "aria2"]
+nixPkgs = ["python313", "ffmpeg", "aria2", "nodejs"]
 
 [start]
 cmd = "sh -c 'exec uvicorn web_app:app --host 0.0.0.0 --port ${PORT:-8080}'"
