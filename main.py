@@ -10,7 +10,7 @@ from telegram import (
     MenuButtonCommands,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
-    CopyTextButton
+    CopyTextButton,
 )
 from telegram.error import Conflict
 from telegram.ext import (
@@ -18,7 +18,7 @@ from telegram.ext import (
     CommandHandler,
     MessageHandler,
     CallbackQueryHandler,
-    filters
+    filters,
 )
 
 # الاستدعاءات المحلية
@@ -46,10 +46,12 @@ async def user_id(update: Update, context):
 
     await update.message.reply_text(
         f"🆔 ID: {user.id}\n👤 Username: {username}",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("📋 Copy ID", copy_text=CopyTextButton(text=str(user.id)))],
-            [InlineKeyboardButton("👤 Copy User", copy_text=CopyTextButton(text=username))]
-        ])
+        reply_markup=InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("📋 Copy ID", copy_text=CopyTextButton(text=str(user.id)))],
+                [InlineKeyboardButton("👤 Copy User", copy_text=CopyTextButton(text=username))],
+            ]
+        ),
     )
 
 
@@ -65,7 +67,7 @@ async def setup_bot_runtime(app: Application):
         BotCommand("start", "بدء / Start"),
         BotCommand("language", "تغيير اللغة / Toggle Language"),
         BotCommand("links", "الروابط / Links"),
-        BotCommand("id", "المعرف / User ID")
+        BotCommand("id", "المعرف / User ID"),
     ]
     admin_commands = user_commands + [BotCommand("admin", "لوحة التحكم / Admin Panel")]
 
@@ -109,8 +111,7 @@ def build_bot_application(use_webhook: bool = True) -> Application:
         builder.updater(None)
 
     app = (
-        builder
-        .connect_timeout(30)
+        builder.connect_timeout(30)
         .read_timeout(120)
         .write_timeout(120)
         .pool_timeout(30)
@@ -133,6 +134,7 @@ def build_bot_application(use_webhook: bool = True) -> Application:
 
 def main():
     import uvicorn
+
     port = int(os.environ.get("PORT", 8080))
     uvicorn.run("web_app:app", host="0.0.0.0", port=port)
 
