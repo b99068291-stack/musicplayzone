@@ -44,6 +44,18 @@ def init_db():
         config_ref = db.collection('settings').document('config')
         if not config_ref.get().exists:
             config_ref.set({'maintenance': '0'})
+
+        try:
+            cookies_doc = db.collection('settings').document('cookies').get()
+            if cookies_doc.exists:
+                cookies_content = (cookies_doc.to_dict() or {}).get('content', '')
+                if cookies_content:
+                    from core.config import COOKIES_FILE
+                    COOKIES_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    COOKIES_FILE.write_text(cookies_content, encoding="utf-8")
+                    logger.info("✅ تم استعادة ملف الكوكيز تلقائياً من Firebase Firestore.")
+        except Exception as ce:
+            logger.warning(f"⚠️ تعذر استعادة الكوكيز من Firebase: {ce}")
     except Exception as e:
         firebase_init_error = str(e)
         logger.error(f"❌ فشل تهيئة Firebase: {e}")
