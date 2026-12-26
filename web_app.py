@@ -3,6 +3,10 @@ import sys
 import uuid
 import time
 import json
+import hmac
+import hashlib
+import asyncio
+import logging
 import sqlite3
 import threading
 import subprocess
@@ -11,18 +15,21 @@ import re
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
-from contextlib import contextmanager
+from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
+from telegram import Update
 import yt_dlp
 
 try:
     from database.operations import stat_inc_sync
 except ImportError:
     def stat_inc_sync(key: str, value: int = 1): pass
+
+logger = logging.getLogger("PlayZoneEnterpriseBot")
 
 # --- التكوين السحابي والإعدادات العامة ---
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
@@ -32,13 +39,96 @@ ADSTERRA_LINK = os.getenv(
     "https://www.effectivecpmnetwork.com/jgv39bh2p?key=8ffb7ed8cb605d90c6d07e1f7a698646"
 )
 
+WEBHOOK_PATH = "/telegram/webhook"
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or (
+    hashlib.sha256(f"playzone_webhook:{TELEGRAM_TOKEN}".encode("utf-8")).hexdigest()
+    if TELEGRAM_TOKEN else ""
+)
+
+def _resolve_webhook_base_url() -> str:
+    raw = (
+        os.getenv("WEBHOOK_URL")
+        or os.getenv("RAILWAY_PUBLIC_DOMAIN")
+        or os.getenv("RENDER_EXTERNAL_URL")
+        or os.getenv("PUBLIC_URL")
+        or ""
+    ).strip().rstrip("/")
+    if not raw:
+        return ""
+    if not raw.startswith(("http://", "https://")):
+        raw = f"https://{raw}"
+    return raw
+
 BASE_DOWNLOAD_DIR = Path("./downloads")
 WEB_DIR = BASE_DOWNLOAD_DIR / "web_library"
 WEB_DIR.mkdir(parents=True, exist_ok=True)
 
 DB_PATH = "playzone_core.db"
 
-app = FastAPI(title="PlayZone Enterprise Backend")
+@asynccontextmanager
+async def lifespan(fastapi_app: FastAPI):
+    ptb_app = None
+    health_task = None
+
+    if TELEGRAM_TOKEN:
+        from main import build_bot_application, setup_bot_runtime
+
+        base_url = _resolve_webhook_base_url()
+        use_webhook = bool(base_url)
+
+        ptb_app = build_bot_application(use_webhook=use_webhook)
+        fastapi_app.state.ptb_app = ptb_app
+
+        await ptb_app.initialize()
+        health_task = await setup_bot_runtime(ptb_app)
+        await ptb_app.start()
+
+        if use_webhook:
+            webhook_url = f"{base_url}{WEBHOOK_PATH}"
+            registered = False
+            for attempt in range(1, 4):
+                try:
+                    await ptb_app.bot.set_webhook(
+                        url=webhook_url,
+                        allowed_updates=Update.ALL_TYPES,
+                        drop_pending_updates=True,
+                        secret_token=WEBHOOK_SECRET or None,
+                    )
+                    registered = True
+                    logger.info(f"🚀 تم تشغيل البوت بنظام Webhook الاحترافي على: {webhook_url}")
+                    break
+                except Exception as e:
+                    logger.warning(f"محاولة تسجيل Webhook رقم {attempt} فشلت: {e}")
+                    await asyncio.sleep(2)
+            if not registered:
+                logger.error("❌ تعذر تسجيل Webhook بعد 3 محاولات؛ تحقق من صحة WEBHOOK_URL.")
+        else:
+            logger.warning("⚠️ المتغير WEBHOOK_URL غير مضبوط؛ سيتم التشغيل بوضع Polling مؤقتاً.")
+            await ptb_app.updater.start_polling(
+                allowed_updates=Update.ALL_TYPES,
+                drop_pending_updates=True,
+            )
+            logger.info("🚀 تم تشغيل البوت بنظام الإدارة المؤسسية (Enterprise Control Center) بنجاح.")
+    else:
+        fastapi_app.state.ptb_app = None
+        logger.warning("⚠️ المتغير TELEGRAM_TOKEN غير متوفر؛ سيعمل الموقع بدون تشغيل البوت.")
+
+    try:
+        yield
+    finally:
+        if health_task and not health_task.done():
+            health_task.cancel()
+            try:
+                await health_task
+            except asyncio.CancelledError:
+                pass
+        if ptb_app:
+            if ptb_app.updater and ptb_app.updater.running:
+                await ptb_app.updater.stop()
+            await ptb_app.stop()
+            await ptb_app.shutdown()
+
+app = FastAPI(title="PlayZone Enterprise Backend", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -140,6 +230,33 @@ def get_hardened_ydl_options(outtmpl_path=None, progress_hook=None):
     if progress_hook:
         opts["progress_hooks"] = [progress_hook]
     return opts
+
+# --- مسار فحص الجاهزية ومسار Webhook لتيليجرام ---
+
+@app.get("/health")
+def health_check():
+    return {"status": "healthy"}
+
+@app.post(WEBHOOK_PATH)
+async def telegram_webhook(request: Request):
+    ptb_app = getattr(request.app.state, "ptb_app", None)
+    if not ptb_app:
+        raise HTTPException(status_code=503, detail="Bot not initialized")
+
+    if WEBHOOK_SECRET:
+        header_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if not hmac.compare_digest(header_secret, WEBHOOK_SECRET):
+            raise HTTPException(status_code=403, detail="Invalid secret token")
+
+    try:
+        data = await request.json()
+        update = Update.de_json(data=data, bot=ptb_app.bot)
+        if update is not None:
+            await ptb_app.update_queue.put(update)
+        return {"ok": True}
+    except Exception as e:
+        logger.error(f"خطأ في معالجة تحديث Webhook: {e}")
+        return {"ok": False}
 
 # --- المسارات والـ API Endpoints ---
 
@@ -712,26 +829,4 @@ async def send_to_telegram(request: Request):
             if thumb and is_audio:
                 try:
                     t_res = requests.get(thumb, timeout=4)
-                    if t_res.status_code == 200: files_payload['thumb'] = ('thumb.jpg', t_res.content, 'image/jpeg')
-                except Exception:
-                    pass
-                    
-            response = requests.post(telegram_url, data=data_payload, files=files_payload, timeout=120)
-            res_data = response.json()
-        
-        if temp_file_created:
-            file_path.unlink(missing_ok=True)
-
-        if response.status_code == 200 and res_data.get("ok"): 
-            return {"success": True}
-        return {"success": False, "error": res_data.get("description", "تأكد من بدء المحادثة مع البوت أولاً.")}
-        
-    except Exception as e: 
-        if temp_file_created and file_path and file_path.exists():
-            file_path.unlink(missing_ok=True)
-        return {"success": False, "error": str(e)}
-
-if __name__ == "__main__":
-    import uvicorn
-    port = int(os.getenv("PORT", 8000))
-    uvicorn.run("web_app:app", host="0.0.0.0", port=port)
+                    if t_res.status_code == 200: files_payload['thumb'] = ('thumb.jpg',
