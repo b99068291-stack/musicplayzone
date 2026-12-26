@@ -3,127 +3,34 @@ import sys
 import uuid
 import time
 import json
-import hmac
-import hashlib
-import asyncio
-import logging
-import shutil
 import sqlite3
-import tempfile
 import threading
 import subprocess
 import requests
 import re
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import quote, urlparse
-from contextlib import contextmanager, asynccontextmanager
+from urllib.parse import quote
+from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from telegram import Update
 import yt_dlp
 
 try:
     from database.operations import stat_inc_sync
 except ImportError:
-    def stat_inc_sync(key: str, value: int = 1):
-        pass
-
-try:
-    from utils.helpers import cookie_file_is_usable
-except ImportError:
-    def cookie_file_is_usable(path: Path, domain_filter: str | None = None) -> bool:
-        return path.exists() and path.stat().st_size > 0
-
-logger = logging.getLogger("PlayZoneEnterpriseBot")
+    def stat_inc_sync(key: str, value: int = 1): pass
 
 # --- التكوين السحابي والإعدادات العامة ---
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "MusicPlayZoneBot")
 ADSTERRA_LINK = os.getenv(
     "ADSTERRA_LINK",
-    "https://www.effectivecpmnetwork.com/jgv39bh2p?key=8ffb7ed8cb605d90c6d07e1f7a698646",
+    "https://www.effectivecpmnetwork.com/jgv39bh2p?key=8ffb7ed8cb605d90c6d07e1f7a698646"
 )
-
-WEBHOOK_PATH = "/telegram/webhook"
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or (
-    hashlib.sha256(f"playzone_webhook:{TELEGRAM_TOKEN}".encode("utf-8")).hexdigest()
-    if TELEGRAM_TOKEN
-    else ""
-)
-
-
-def _resolve_webhook_base_url() -> str:
-    raw = (
-        os.getenv("WEBHOOK_URL")
-        or os.getenv("RAILWAY_PUBLIC_DOMAIN")
-        or os.getenv("RENDER_EXTERNAL_URL")
-        or os.getenv("PUBLIC_URL")
-        or ""
-    ).strip().rstrip("/")
-    if not raw:
-        return ""
-    if raw.endswith(WEBHOOK_PATH):
-        raw = raw[: -len(WEBHOOK_PATH)].rstrip("/")
-    if not raw.startswith(("http://", "https://")):
-        raw = f"https://{raw}"
-    return raw
-
-
-def _is_youtube_url(url: str) -> bool:
-    host = (urlparse(url).hostname or "").lower()
-    return any(
-        d in host
-        for d in ("youtube.com", "youtu.be", "youtube-nocookie.com")
-    )
-
-
-def _is_youtube_retryable_error(err: Exception) -> bool:
-    msg = str(err).lower()
-    markers = (
-        "sign in to confirm",
-        "not a bot",
-        "cookies",
-        "login required",
-        "requested format is not available",
-        "this video is not available",
-        "failed to extract",
-        "http error 403",
-        "http error 429",
-    )
-    return any(m in msg for m in markers)
-
-
-def _build_web_youtube_extractor_args(clients: list[str], use_cookies: bool) -> dict:
-    yt_args = {"player_client": list(clients)}
-    po_token = os.getenv("YT_PO_TOKEN", "").strip()
-    if po_token:
-        yt_args["po_token"] = [p.strip() for p in po_token.split(",") if p.strip()]
-    visitor_data = os.getenv("YT_VISITOR_DATA", "").strip()
-    if visitor_data and not use_cookies:
-        yt_args["visitor_data"] = [visitor_data]
-    return yt_args
-
-
-@contextmanager
-def _temp_web_cookiefile(domain_filter: str | None = None):
-    cookie_path = Path(os.getenv("COOKIES_FILE", "cookies.txt"))
-    if not cookie_file_is_usable(cookie_path, domain_filter=domain_filter):
-        yield None
-        return
-
-    fd, tmp_name = tempfile.mkstemp(prefix="pz_web_cookies_", suffix=".txt")
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        shutil.copy2(cookie_path, tmp_path)
-        yield str(tmp_path)
-    finally:
-        tmp_path.unlink(missing_ok=True)
-
 
 BASE_DOWNLOAD_DIR = Path("./downloads")
 WEB_DIR = BASE_DOWNLOAD_DIR / "web_library"
@@ -131,72 +38,7 @@ WEB_DIR.mkdir(parents=True, exist_ok=True)
 
 DB_PATH = "playzone_core.db"
 
-
-@asynccontextmanager
-async def lifespan(fastapi_app: FastAPI):
-    ptb_app = None
-    health_task = None
-
-    if TELEGRAM_TOKEN:
-        from main import build_bot_application, setup_bot_runtime
-
-        base_url = _resolve_webhook_base_url()
-        use_webhook = bool(base_url)
-
-        ptb_app = build_bot_application(use_webhook=use_webhook)
-        fastapi_app.state.ptb_app = ptb_app
-
-        await ptb_app.initialize()
-        health_task = await setup_bot_runtime(ptb_app)
-        await ptb_app.start()
-
-        if use_webhook:
-            webhook_url = f"{base_url}{WEBHOOK_PATH}"
-            registered = False
-            for attempt in range(1, 4):
-                try:
-                    await ptb_app.bot.set_webhook(
-                        url=webhook_url,
-                        allowed_updates=Update.ALL_TYPES,
-                        drop_pending_updates=True,
-                        secret_token=WEBHOOK_SECRET or None,
-                    )
-                    registered = True
-                    logger.info(f"🚀 تم تشغيل البوت بنظام Webhook الاحترافي على: {webhook_url}")
-                    break
-                except Exception as e:
-                    logger.warning(f"محاولة تسجيل Webhook رقم {attempt} فشلت: {e}")
-                    await asyncio.sleep(2)
-            if not registered:
-                logger.error("❌ تعذر تسجيل Webhook بعد 3 محاولات؛ تحقق من صحة WEBHOOK_URL.")
-        else:
-            logger.warning("⚠️ المتغير WEBHOOK_URL غير مضبوط؛ سيتم التشغيل بوضع Polling مؤقتاً.")
-            await ptb_app.updater.start_polling(
-                allowed_updates=Update.ALL_TYPES,
-                drop_pending_updates=True,
-            )
-            logger.info("🚀 تم تشغيل البوت بنظام الإدارة المؤسسية (Enterprise Control Center) بنجاح.")
-    else:
-        fastapi_app.state.ptb_app = None
-        logger.warning("⚠️ المتغير TELEGRAM_TOKEN غير متوفر؛ سيعمل الموقع بدون تشغيل البوت.")
-
-    try:
-        yield
-    finally:
-        if health_task and not health_task.done():
-            health_task.cancel()
-            try:
-                await health_task
-            except asyncio.CancelledError:
-                pass
-        if ptb_app:
-            if ptb_app.updater and ptb_app.updater.running:
-                await ptb_app.updater.stop()
-            await ptb_app.stop()
-            await ptb_app.shutdown()
-
-
-app = FastAPI(title="PlayZone Enterprise Backend", lifespan=lifespan)
+app = FastAPI(title="PlayZone Enterprise Backend")
 
 app.add_middleware(
     CORSMiddleware,
@@ -207,7 +49,6 @@ app.add_middleware(
 )
 
 app.mount("/files", StaticFiles(directory=WEB_DIR), name="files")
-
 
 # --- إدارة قاعدة البيانات المحلية (SQLite - WAL Mode) ---
 @contextmanager
@@ -220,42 +61,33 @@ def get_db():
     finally:
         conn.close()
 
-
 def init_db():
     with get_db() as conn:
-        conn.execute(
-            """
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS progress (
                 job_id TEXT PRIMARY KEY,
                 status TEXT,
                 data TEXT,
                 timestamp REAL
-            )"""
-        )
-        conn.execute(
-            """
+            )""")
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS ads (
                 click_id TEXT PRIMARY KEY,
                 status TEXT,
                 created_at REAL
-            )"""
-        )
-        conn.execute(
-            """
+            )""")
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS web_live_sessions (
                 session_id TEXT PRIMARY KEY,
                 tg_id TEXT,
                 device TEXT,
                 last_ping REAL
-            )"""
-        )
+            )""")
         conn.commit()
-
 
 init_db()
 
 DOWNLOAD_POOL = ThreadPoolExecutor(max_workers=10)
-
 
 def cleanup_cron():
     while True:
@@ -264,7 +96,7 @@ def cleanup_cron():
             for file_path in WEB_DIR.glob("*"):
                 if file_path.is_file() and now - file_path.stat().st_mtime > 86400:
                     file_path.unlink(missing_ok=True)
-
+            
             with get_db() as conn:
                 conn.execute("DELETE FROM progress WHERE ? - timestamp > 86400", (now,))
                 conn.execute("DELETE FROM ads WHERE ? - created_at > 3600", (now,))
@@ -274,20 +106,10 @@ def cleanup_cron():
             pass
         time.sleep(1800)
 
-
 threading.Thread(target=cleanup_cron, daemon=True).start()
 
-
 # --- خيارات yt-dlp الأساسية والمحصنة ---
-def get_hardened_ydl_options(
-    outtmpl_path=None,
-    progress_hook=None,
-    use_cookies: bool = True,
-    cookiefile_override: str | None = None,
-    player_clients: list[str] | None = None,
-    is_youtube: bool = True,
-):
-    clients = player_clients or (["web", "web_safari"] if use_cookies else ["android_vr"])
+def get_hardened_ydl_options(outtmpl_path=None, progress_hook=None):
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -299,84 +121,25 @@ def get_hardened_ydl_options(
         "cachedir": False,
         "concurrent_fragment_downloads": 5,
         "no_check_certificate": True,
-        "js_runtimes": {"node": {}},
-        "remote_components": ["ejs:github"],
         "extractor_args": {
-            "youtube": _build_web_youtube_extractor_args(clients, use_cookies),
+            "youtube": {
+                "player_client": ["android", "ios", "tv"],
+                "player_skip": ["web", "mweb"]
+            }
         },
-    }
-
-    if not is_youtube:
-        opts["http_headers"] = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-            "Accept-Language": "en-US,en;q=0.9",
+        "http_headers": {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9"
         }
-
-    proxy_url = os.getenv("PROXY_URL", "").strip()
-    if proxy_url:
-        opts["proxy"] = proxy_url
-
-    if use_cookies:
-        if cookiefile_override:
-            opts["cookiefile"] = cookiefile_override
-        else:
-            cookie_path = Path(os.getenv("COOKIES_FILE", "cookies.txt"))
-            if cookie_file_is_usable(cookie_path):
-                opts["cookiefile"] = str(cookie_path)
-
+    }
+    cookie_path = Path("cookies.txt")
+    if cookie_path.exists() and cookie_path.stat().st_size > 0:
+        opts["cookiefile"] = str(cookie_path)
     if outtmpl_path:
         opts["outtmpl"] = str(outtmpl_path)
     if progress_hook:
         opts["progress_hooks"] = [progress_hook]
     return opts
-
-
-def _build_web_attempts(url: str) -> list[tuple[bool, list[str]]]:
-    cookie_path = Path(os.getenv("COOKIES_FILE", "cookies.txt"))
-    if _is_youtube_url(url):
-        attempts = []
-        if cookie_file_is_usable(cookie_path, domain_filter="youtube.com"):
-            attempts.append((True, ["web", "web_safari"]))
-            attempts.append((True, ["tv"]))
-        attempts.append((False, ["android_vr"]))
-        attempts.append((False, ["tv_embedded", "ios", "mweb"]))
-        return attempts
-    has_cookies = cookie_file_is_usable(cookie_path)
-    return [(has_cookies, ["web"])]
-
-
-# --- مسار فحص الجاهزية ومسار Webhook لتيليجرام ---
-
-@app.get("/health")
-def health_check():
-    return {"status": "healthy"}
-
-
-@app.post(WEBHOOK_PATH)
-async def telegram_webhook(request: Request):
-    ptb_app = getattr(request.app.state, "ptb_app", None)
-    if not ptb_app:
-        raise HTTPException(status_code=503, detail="Bot not initialized")
-
-    if WEBHOOK_SECRET:
-        header_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
-        if not hmac.compare_digest(header_secret, WEBHOOK_SECRET):
-            raise HTTPException(status_code=403, detail="Invalid secret token")
-
-    try:
-        data = await request.json()
-        update = Update.de_json(data=data, bot=ptb_app.bot)
-        if update is not None:
-            await ptb_app.update_queue.put(update)
-        return {"ok": True}
-    except Exception as e:
-        logger.error(f"خطأ في معالجة تحديث Webhook: {e}")
-        return {"ok": False}
-
 
 # --- المسارات والـ API Endpoints ---
 
@@ -388,13 +151,11 @@ def home():
     with open(index_path, "r", encoding="utf-8") as f:
         return HTMLResponse(content=f.read().replace("{BOT_USERNAME}", BOT_USERNAME))
 
-
 @app.get("/styles.css")
 def get_css():
     if Path("styles.css").exists():
         return FileResponse("styles.css", media_type="text/css")
     raise HTTPException(status_code=404, detail="File not found")
-
 
 @app.get("/app.js")
 def get_js():
@@ -402,21 +163,19 @@ def get_js():
         return FileResponse("app.js", media_type="application/javascript")
     raise HTTPException(status_code=404, detail="File not found")
 
-
 @app.get("/api/download_file/{filename}")
 def download_file_direct(filename: str):
     file_path = WEB_DIR / filename
     if not file_path.exists():
-        job_prefix = filename.split(".")[0]
+        job_prefix = filename.split('.')[0]
         matching = [f for f in WEB_DIR.glob(f"{job_prefix}.*") if not f.name.endswith(".part")]
         if matching:
             file_path = matching[0]
-
+            
     if file_path.exists() and file_path.is_file():
         media_type = "audio/mpeg" if file_path.name.endswith(".mp3") else "video/mp4"
         return FileResponse(file_path, filename=file_path.name, media_type=media_type)
     raise HTTPException(status_code=404, detail="الملف غير موجود")
-
 
 @app.post("/api/ping_session")
 async def ping_session(request: Request):
@@ -425,46 +184,38 @@ async def ping_session(request: Request):
         tg_id = str(data.get("tg_id", "")).strip() or "زائر مجهول"
         device = str(data.get("device", "غير معروف"))
         client_ip = request.client.host if request.client else "unknown"
-        clean_ip = client_ip.replace(".", "_").replace(":", "_")
-
+        clean_ip = client_ip.replace('.', '_').replace(':', '_')
+        
         doc_id = f"usr_{tg_id}" if (tg_id != "زائر مجهول" and tg_id.isdigit()) else f"anon_{clean_ip}"
         now_ts = time.time()
 
         with get_db() as conn:
-            conn.execute(
-                """
+            conn.execute("""
                 INSERT INTO web_live_sessions (session_id, tg_id, device, last_ping)
                 VALUES (?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     tg_id=excluded.tg_id,
                     device=excluded.device,
                     last_ping=excluded.last_ping
-                """,
-                (doc_id, tg_id, device, now_ts),
-            )
+            """, (doc_id, tg_id, device, now_ts))
             conn.commit()
 
         try:
             from database.connection import db
-
             if db is not None:
-                db.collection("web_visitors").document(doc_id).set(
-                    {
-                        "session_id": doc_id,
-                        "tg_id": tg_id,
-                        "device": device,
-                        "ip": client_ip,
-                        "last_ping": now_ts,
-                    },
-                    merge=True,
-                )
+                db.collection('web_visitors').document(doc_id).set({
+                    'session_id': doc_id,
+                    'tg_id': tg_id,
+                    'device': device,
+                    'ip': client_ip,
+                    'last_ping': now_ts
+                }, merge=True)
         except Exception:
             pass
 
         return {"success": True}
     except Exception as e:
         return {"success": False, "error": str(e)}
-
 
 def get_web_visitors_report() -> str:
     now = time.time()
@@ -480,29 +231,22 @@ def get_web_visitors_report() -> str:
     except ImportError:
         db = None
         firestore = None
-
-        def esc(s):
-            return str(s) if s else ""
+        def esc(s): return str(s) if s else ""
 
     if db is not None and firestore is not None:
         try:
-            docs = (
-                db.collection("web_visitors")
-                .order_by("last_ping", direction=firestore.Query.DESCENDING)
-                .limit(30)
-                .stream()
-            )
+            docs = db.collection('web_visitors').order_by('last_ping', direction=firestore.Query.DESCENDING).limit(30).stream()
             for doc in docs:
                 d = doc.to_dict()
-                tg_key = str(d.get("tg_id", "")).strip()
-                v_key = tg_key if tg_key != "زائر مجهول" else d.get("session_id")
-
+                tg_key = str(d.get('tg_id', '')).strip()
+                v_key = tg_key if tg_key != "زائر مجهول" else d.get('session_id')
+                
                 if v_key in seen_users:
                     continue
                 seen_users.add(v_key)
-
+                
                 rows.append(d)
-                if float(d.get("last_ping", 0)) >= online_threshold:
+                if float(d.get('last_ping', 0)) >= online_threshold:
                     online_count += 1
                 if len(rows) >= 15:
                     break
@@ -515,64 +259,58 @@ def get_web_visitors_report() -> str:
                 "SELECT session_id, tg_id, device, last_ping FROM web_live_sessions ORDER BY last_ping DESC LIMIT 30"
             )
             for r in cursor.fetchall():
-                tg_key = str(r["tg_id"]).strip()
-                v_key = tg_key if tg_key != "زائر مجهول" else r["session_id"]
-
+                tg_key = str(r['tg_id']).strip()
+                v_key = tg_key if tg_key != "زائر مجهول" else r['session_id']
+                
                 if v_key in seen_users:
                     continue
                 seen_users.add(v_key)
-
-                lp = float(r["last_ping"])
+                
+                lp = float(r['last_ping'])
                 if lp >= online_threshold:
                     online_count += 1
-
-                rows.append(
-                    {
-                        "tg_id": r["tg_id"],
-                        "device": r["device"],
-                        "last_ping": lp,
-                    }
-                )
+                    
+                rows.append({
+                    'tg_id': r['tg_id'],
+                    'device': r['device'],
+                    'last_ping': lp
+                })
                 if len(rows) >= 15:
                     break
 
     if not rows:
         return "🌐 <b>لا يوجد زوار في الموقع حالياً.</b>"
 
-    text = "🌐 <b>رادار زوار الموقع الإلكتروني المتكامل (Firebase)</b>\n\n"
+    text = f"🌐 <b>رادار زوار الموقع الإلكتروني المتكامل (Firebase)</b>\n\n"
     text += f"🟢 <b>المتواجدون الآن (أونلاين):</b> {online_count} زائر\n\n"
     text += "📋 <b>أحدث الزوار ومعلوماتهم والتوقيتات:</b>\n\n"
 
     local_tz = timezone(timedelta(hours=3))
 
     for r in rows:
-        tg_id_str = str(r.get("tg_id", "")).strip()
-        last_ping = float(r.get("last_ping", 0))
+        tg_id_str = str(r.get('tg_id', '')).strip()
+        last_ping = float(r.get('last_ping', 0))
         is_online = last_ping >= online_threshold
         status_str = "🟢 أونلاين" if is_online else "🔴 غير متواجد"
-
+        
         dt = datetime.fromtimestamp(last_ping, tz=timezone.utc).astimezone(local_tz)
-        exact_time = dt.strftime("%Y-%m-%d %I:%M %p")
-        device_str = r.get("device") or "متصفح ويب 🌐"
-
+        exact_time = dt.strftime('%Y-%m-%d %I:%M %p')
+        device_str = r.get('device') or "متصفح ويب 🌐"
+        
         user_header = "👤 <b>زائر مجهول</b>"
         id_line = ""
 
         if tg_id_str != "زائر مجهول" and tg_id_str.isdigit() and db is not None:
             try:
-                u_doc = db.collection("users").document(tg_id_str).get()
+                u_doc = db.collection('users').document(tg_id_str).get()
                 if u_doc.exists:
                     u = u_doc.to_dict()
-                    first_name = esc(u.get("first_name", ""))
-                    last_name = esc(u.get("last_name", ""))
+                    first_name = esc(u.get('first_name', ''))
+                    last_name = esc(u.get('last_name', ''))
                     full_name = f"{first_name} {last_name}".strip() or "مستخدم"
-                    username = u.get("username")
-                    uname_str = (
-                        f" (@{esc(username)})"
-                        if username and username != "لا يوجد" and username != ""
-                        else ""
-                    )
-
+                    username = u.get('username')
+                    uname_str = f" (@{esc(username)})" if username and username != "لا يوجد" and username != "" else ""
+                    
                     user_header = f"👤 <code>{full_name}</code>{uname_str}"
                     id_line = f"\n  └ 🆔 <code>{tg_id_str}</code>"
                 else:
@@ -585,73 +323,13 @@ def get_web_visitors_report() -> str:
             user_header = "👤 <b>مستخدم</b>"
             id_line = f"\n  └ 🆔 <code>{tg_id_str}</code>"
 
-        text += (
-            f"• {user_header}{id_line}\n"
-            f"  └ {device_str} | {status_str}\n"
-            f"  └ 🕒 <code>{exact_time}</code>\n\n"
-        )
+        text += f"• {user_header}{id_line}\n  └ {device_str} | {status_str}\n  └ 🕒 <code>{exact_time}</code>\n\n"
 
     return text
-
 
 @app.get("/api/admin/web_visitors")
 def api_admin_web_visitors():
     return {"report": get_web_visitors_report()}
-
-
-def _run_web_search_sync(query: str) -> list:
-    for use_cookies in (False, True):
-        with _temp_web_cookiefile(domain_filter="youtube.com") as tmp_cookie:
-            if use_cookies and not tmp_cookie:
-                continue
-            opts = get_hardened_ydl_options(
-                use_cookies=use_cookies,
-                cookiefile_override=tmp_cookie,
-                player_clients=["web", "mweb"],
-                is_youtube=True,
-            )
-            opts["extract_flat"] = True
-            opts.pop("playlist_items", None)
-            opts.pop("noplaylist", None)
-
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                raw_results = ydl.extract_info(f"ytsearch25:{query}", download=False) or {}
-
-            entries = raw_results.get("entries") or []
-            valid_videos = []
-            for entry in entries:
-                if not entry:
-                    continue
-                video_id = entry.get("id")
-                title = entry.get("title")
-                if video_id and title:
-                    thumb_url = entry.get("thumbnail") or (
-                        entry.get("thumbnails")[0].get("url")
-                        if entry.get("thumbnails")
-                        else f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
-                    )
-                    uploader = (
-                        entry.get("uploader")
-                        or entry.get("creator")
-                        or entry.get("channel")
-                        or entry.get("uploader_id")
-                        or "غير معروف"
-                    )
-                    valid_videos.append(
-                        {
-                            "id": video_id,
-                            "title": title,
-                            "duration": entry.get("duration") or 0,
-                            "uploader": uploader,
-                            "thumbnail": thumb_url,
-                        }
-                    )
-                if len(valid_videos) == 15:
-                    break
-            if valid_videos:
-                return valid_videos
-    return []
-
 
 @app.post("/api/search")
 async def api_search(request: Request):
@@ -659,81 +337,77 @@ async def api_search(request: Request):
     try:
         data = await request.json()
         query = data.get("query", "")
-        valid_videos = await asyncio.to_thread(_run_web_search_sync, query)
+        opts = get_hardened_ydl_options()
+        opts['extract_flat'] = True
+        if 'playlist_items' in opts: del opts['playlist_items']
+        if 'noplaylist' in opts: del opts['noplaylist']
+        
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            raw_results = ydl.extract_info(f"ytsearch25:{query}", download=False) or {}
+            
+        entries = raw_results.get("entries") or []
+        valid_videos = []
+        for entry in entries:
+            if not entry: continue
+            video_id = entry.get("id")
+            title = entry.get("title")
+            if video_id and title:
+                thumb_url = entry.get("thumbnail") or (
+                    entry.get("thumbnails")[0].get("url") if entry.get("thumbnails")
+                    else f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+                )
+                
+                # آلية الفحص الشامل لاسم الناشر في البحث
+                uploader = entry.get("uploader") or entry.get("creator") or entry.get("channel") or entry.get("uploader_id") or "غير معروف"
+                
+                valid_videos.append({
+                    "id": video_id,
+                    "title": title,
+                    "duration": entry.get("duration") or 0,
+                    "uploader": uploader,
+                    "thumbnail": thumb_url
+                })
+            if len(valid_videos) == 15: break
         return {"success": True, "entries": valid_videos}
     except Exception as e:
         return {"success": False, "error": str(e)}
-
-
-def _run_web_preview_sync(url: str) -> dict:
-    is_yt = _is_youtube_url(url)
-    domain_filter = "youtube.com" if is_yt else None
-    last_error = None
-
-    for use_cookies, clients in _build_web_attempts(url):
-        try:
-            with _temp_web_cookiefile(domain_filter=domain_filter) as tmp_cookie:
-                if use_cookies and not tmp_cookie:
-                    continue
-                opts = get_hardened_ydl_options(
-                    use_cookies=use_cookies,
-                    cookiefile_override=tmp_cookie,
-                    player_clients=clients,
-                    is_youtube=is_yt,
-                )
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(url, download=False)
-
-                thumb = info.get("thumbnail")
-                if not thumb and info.get("thumbnails"):
-                    thumb = info.get("thumbnails")[-1].get("url")
-
-                uploader = (
-                    info.get("uploader")
-                    or info.get("creator")
-                    or info.get("channel")
-                    or info.get("uploader_id")
-                    or info.get("extractor_key")
-                    or "غير معروف"
-                )
-
-                return {
-                    "success": True,
-                    "title": info.get("title", "بدون عنوان"),
-                    "thumb": thumb or "",
-                    "uploader": uploader,
-                    "duration": info.get("duration", 0),
-                }
-        except Exception as e:
-            last_error = e
-            if not is_yt or not _is_youtube_retryable_error(e):
-                raise
-    raise last_error or RuntimeError("فشل جلب المعاينة")
-
 
 @app.post("/api/preview")
 async def get_preview(request: Request):
     try:
         data = await request.json()
         url = data.get("url", "")
-        return await asyncio.to_thread(_run_web_preview_sync, url)
+        opts = get_hardened_ydl_options()
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            
+            # تحسين سحب صورة المعاينة للمنصات الأخرى
+            thumb = info.get("thumbnail")
+            if not thumb and info.get("thumbnails"):
+                thumb = info.get("thumbnails")[-1].get("url")
+                
+            # آلية الفحص الشامل لاسم الناشر في المعاينة
+            uploader = info.get("uploader") or info.get("creator") or info.get("channel") or info.get("uploader_id") or info.get("extractor_key") or "غير معروف"
+
+            return {
+                "success": True,
+                "title": info.get("title", "بدون عنوان"),
+                "thumb": thumb or "",
+                "uploader": uploader,
+                "duration": info.get("duration", 0)
+            }
     except Exception as e:
         return {"success": False, "error": str(e)}
-
 
 @app.get("/api/generate_ad_session")
 def generate_ad_session():
     stat_inc_sync("adsterra_clicks", 1)
     click_id = uuid.uuid4().hex[:12]
     with get_db() as conn:
-        conn.execute(
-            "INSERT INTO ads (click_id, status, created_at) VALUES (?, ?, ?)",
-            (click_id, "pending", time.time()),
-        )
+        conn.execute("INSERT INTO ads (click_id, status, created_at) VALUES (?, ?, ?)", (click_id, "pending", time.time()))
         conn.commit()
     separator = "&" if "?" in ADSTERRA_LINK else "?"
     return {"click_id": click_id, "ad_link": f"{ADSTERRA_LINK}{separator}clickid={click_id}"}
-
 
 @app.get("/api/ad_callback")
 def ad_callback(clickid: str):
@@ -745,199 +419,121 @@ def ad_callback(clickid: str):
             return {"status": "success", "message": "Verified"}
     return {"status": "error", "message": "Invalid token"}
 
-
 @app.get("/api/check_ad_status/{click_id}")
 def check_ad_status(click_id: str):
     with get_db() as conn:
         cursor = conn.execute("SELECT * FROM ads WHERE click_id = ?", (click_id,))
         row = cursor.fetchone()
-        if not row:
-            return {"status": "not_found"}
+        if not row: return {"status": "not_found"}
         if row["status"] == "verified" or (time.time() - row["created_at"] > 10):
             return {"status": "verified"}
         return {"status": row["status"]}
-
 
 def bg_download_worker(job_id: str, url: str, mode: str, res: str):
     last_update = [0.0]
 
     def hook(d):
-        if d["status"] == "downloading":
+        if d['status'] == 'downloading':
             now = time.time()
             if now - last_update[0] < 0.5:
                 return
             last_update[0] = now
 
-            total = d.get("total_bytes") or d.get("total_bytes_estimate", 1)
-            downloaded = d.get("downloaded_bytes", 0)
-            speed = d.get("speed", 0)
+            total = d.get('total_bytes') or d.get('total_bytes_estimate', 1)
+            downloaded = d.get('downloaded_bytes', 0)
+            speed = d.get('speed', 0)
             payload = {
                 "status": "downloading",
                 "percent": round((downloaded / total) * 100, 1) if total > 0 else 0,
                 "total_mb": f"{total / 1048576:.1f} MB",
                 "dl_mb": f"{downloaded / 1048576:.1f} MB",
-                "spd_mb": f"{speed / 1048576:.1f} MB/s" if speed else "0 MB/s",
+                "spd_mb": f"{speed / 1048576:.1f} MB/s" if speed else "0 MB/s"
             }
             try:
                 with get_db() as conn:
-                    conn.execute(
-                        "UPDATE progress SET status='downloading', data=?, timestamp=? WHERE job_id=?",
-                        (json.dumps(payload), time.time(), job_id),
-                    )
+                    conn.execute("UPDATE progress SET status='downloading', data=?, timestamp=? WHERE job_id=?", (json.dumps(payload), time.time(), job_id))
                     conn.commit()
             except Exception:
                 pass
-        elif d["status"] == "finished":
+        elif d['status'] == 'finished':
             try:
                 payload = {"status": "converting", "percent": 99.0, "spd_mb": "معالجة..."}
                 with get_db() as conn:
-                    conn.execute(
-                        "UPDATE progress SET status='converting', data=?, timestamp=? WHERE job_id=?",
-                        (json.dumps(payload), time.time(), job_id),
-                    )
+                    conn.execute("UPDATE progress SET status='converting', data=?, timestamp=? WHERE job_id=?", (json.dumps(payload), time.time(), job_id))
                     conn.commit()
             except Exception:
                 pass
 
+    opts = get_hardened_ydl_options(outtmpl_path=WEB_DIR / f'{job_id}.%(ext)s', progress_hook=hook)
     max_fs = "49M"
-
-    def _apply_format_opts(opts: dict):
-        if mode == "raw_audio":
-            opts.update(
-                {
-                    "format": (
-                        f"bestaudio[acodec=opus][filesize<?{max_fs}]/"
-                        f"bestaudio[ext=m4a][filesize<?{max_fs}]/"
-                        "bestaudio/best"
-                    )
-                }
-            )
-        elif mode == "audio":
-            opts.update(
-                {
-                    "format": "bestaudio/best",
-                    "postprocessors": [
-                        {
-                            "key": "FFmpegExtractAudio",
-                            "preferredcodec": "mp3",
-                            "preferredquality": "192",
-                        }
-                    ],
-                }
-            )
-        elif mode == "raw_video":
-            opts.update(
-                {
-                    "format": (
-                        f"bestvideo[vcodec^=avc1][filesize<?{max_fs}]+bestaudio[acodec^=mp4a]/"
-                        f"best[ext=mp4][filesize<?{max_fs}]/"
-                        "bestvideo+bestaudio/best"
-                    ),
-                    "merge_output_format": "mp4",
-                    "postprocessor_args": {"ffmpeg": ["-c:a", "aac", "-b:a", "320k"]},
-                }
-            )
-        else:
-            target_res = res if res and res != "best" else "720"
-            opts.update(
-                {
-                    "format": (
-                        f"bestvideo[vcodec^=avc1][height<={target_res}][filesize<?{max_fs}]"
-                        "+bestaudio[acodec^=mp4a]/"
-                        f"best[ext=mp4][height<={target_res}][filesize<?{max_fs}]/"
-                        "bestvideo+bestaudio/best"
-                    ),
-                    "merge_output_format": "mp4",
-                    "postprocessor_args": {"ffmpeg": ["-c:a", "aac", "-b:a", "192k"]},
-                }
-            )
-
-    is_yt = _is_youtube_url(url)
-    domain_filter = "youtube.com" if is_yt else None
-    last_error = None
-    info = None
-
-    for use_cookies, clients in _build_web_attempts(url):
-        try:
-            for leftover in WEB_DIR.glob(f"{job_id}.*"):
-                leftover.unlink(missing_ok=True)
-
-            with _temp_web_cookiefile(domain_filter=domain_filter) as tmp_cookie:
-                if use_cookies and not tmp_cookie:
-                    continue
-                opts = get_hardened_ydl_options(
-                    outtmpl_path=WEB_DIR / f"{job_id}.%(ext)s",
-                    progress_hook=hook,
-                    use_cookies=use_cookies,
-                    cookiefile_override=tmp_cookie,
-                    player_clients=clients,
-                    is_youtube=is_yt,
-                )
-                _apply_format_opts(opts)
-
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
-                last_error = None
-                break
-        except Exception as e:
-            last_error = e
-            if not is_yt or not _is_youtube_retryable_error(e):
-                break
-
-    if last_error is not None or info is None:
-        payload = {"status": "error", "error": str(last_error or "فشل التحميل")}
-        with get_db() as conn:
-            conn.execute(
-                "UPDATE progress SET status='error', data=? WHERE job_id=?",
-                (json.dumps(payload), job_id),
-            )
-            conn.commit()
-        return
-
+    
+    if mode == 'raw_audio':
+        opts.update({
+            'format': f"bestaudio[acodec=opus][filesize<?{max_fs}]/bestaudio[ext=m4a][filesize<?{max_fs}]/bestaudio/best"
+        })
+    elif mode == 'audio':
+        opts.update({
+            'format': 'bestaudio/best',
+            'postprocessors': [{
+                'key': 'FFmpegExtractAudio',
+                'preferredcodec': 'mp3',
+                'preferredquality': '192'
+            }]
+        })
+    elif mode == 'raw_video':
+        opts.update({
+            'format': (
+                f"bestvideo[vcodec^=avc1][filesize<?{max_fs}]+bestaudio[acodec^=mp4a]/"
+                f"best[ext=mp4][filesize<?{max_fs}]/"
+                f"bestvideo+bestaudio/best"
+            ),
+            'merge_output_format': 'mp4',
+            'postprocessor_args': {'ffmpeg': ['-c:a', 'aac', '-b:a', '320k']}
+        })
+    else:
+        target_res = res if res and res != 'best' else '720'
+        opts.update({
+            'format': (
+                f"bestvideo[vcodec^=avc1][height<={target_res}][filesize<?{max_fs}]+bestaudio[acodec^=mp4a]/"
+                f"best[ext=mp4][height<={target_res}][filesize<?{max_fs}]/"
+                f"bestvideo+bestaudio/best"
+            ),
+            'merge_output_format': 'mp4',
+            'postprocessor_args': {'ffmpeg': ['-c:a', 'aac', '-b:a', '192k']}
+        })
+    
     try:
-        matching_files = [
-            f for f in WEB_DIR.glob(f"{job_id}.*") if not f.name.endswith(".part")
-        ]
-        if matching_files:
-            filename = matching_files[0].name
-        else:
-            ext = "mp3" if mode == "audio" else "mp4"
-            filename = f"{job_id}.{ext}"
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            
+            matching_files = [f for f in WEB_DIR.glob(f"{job_id}.*") if not f.name.endswith(".part")]
+            if matching_files:
+                filename = matching_files[0].name
+            else:
+                ext = 'mp3' if mode == 'audio' else 'mp4'
+                filename = f"{job_id}.{ext}"
 
-        uploader = (
-            info.get("uploader")
-            or info.get("creator")
-            or info.get("channel")
-            or info.get("uploader_id")
-            or info.get("extractor_key")
-            or "غير معروف"
-        )
+            # آلية الفحص الشامل لاسم الناشر في المعالجة النهائية
+            uploader = info.get("uploader") or info.get("creator") or info.get("channel") or info.get("uploader_id") or info.get("extractor_key") or "غير معروف"
 
-        payload = {
-            "status": "completed",
-            "url": f"/files/{filename}",
-            "title": info.get("title", "مقطع"),
-            "thumb": info.get("thumbnail", ""),
-            "uploader": uploader,
-            "duration": info.get("duration", 0),
-            "is_audio": mode in ["audio", "raw_audio"],
-        }
-        with get_db() as conn:
-            conn.execute(
-                "UPDATE progress SET status='completed', data=? WHERE job_id=?",
-                (json.dumps(payload), job_id),
-            )
-            conn.commit()
-        stat_inc_sync("web_downloads", 1)
+            payload = {
+                "status": "completed",
+                "url": f"/files/{filename}",
+                "title": info.get('title', 'مقطع'),
+                "thumb": info.get('thumbnail', ''),
+                "uploader": uploader,
+                "duration": info.get('duration', 0),
+                "is_audio": mode in ['audio', 'raw_audio']
+            }
+            with get_db() as conn:
+                conn.execute("UPDATE progress SET status='completed', data=? WHERE job_id=?", (json.dumps(payload), job_id))
+                conn.commit()
+            stat_inc_sync("web_downloads", 1)
     except Exception as e:
         payload = {"status": "error", "error": str(e)}
         with get_db() as conn:
-            conn.execute(
-                "UPDATE progress SET status='error', data=? WHERE job_id=?",
-                (json.dumps(payload), job_id),
-            )
+            conn.execute("UPDATE progress SET status='error', data=? WHERE job_id=?", (json.dumps(payload), job_id))
             conn.commit()
-
 
 @app.post("/api/download")
 async def start_download(request: Request):
@@ -953,38 +549,29 @@ async def start_download(request: Request):
     with get_db() as conn:
         cursor = conn.execute("SELECT * FROM ads WHERE click_id = ?", (click_id,))
         row = cursor.fetchone()
-        if not row:
-            return {"success": False, "error": "جلسة إعلانية غير صالحة."}
+        if not row: return {"success": False, "error": "جلسة إعلانية غير صالحة."}
         if not (row["status"] == "verified" or (time.time() - row["created_at"] > 10)):
             return {"success": False, "error": "خطأ: لم يتم تأكيد فك قفل التحميل بعد."}
 
     stat_inc_sync("adsterra_verified", 1)
     job_id = uuid.uuid4().hex[:8]
     with get_db() as conn:
-        conn.execute(
-            "INSERT INTO progress (job_id, status, data, timestamp) VALUES (?, ?, ?, ?)",
-            (job_id, "starting", "{}", time.time()),
-        )
+        conn.execute("INSERT INTO progress (job_id, status, data, timestamp) VALUES (?, ?, ?, ?)", (job_id, "starting", "{}", time.time()))
         conn.commit()
-
+        
     DOWNLOAD_POOL.submit(bg_download_worker, job_id, url, mode, resolution)
     return {"success": True, "job_id": job_id}
-
 
 @app.get("/api/progress/{job_id}")
 def get_progress(job_id: str):
     with get_db() as conn:
         cursor = conn.execute("SELECT * FROM progress WHERE job_id = ?", (job_id,))
         row = cursor.fetchone()
-        if not row:
-            return {"status": "waiting"}
+        if not row: return {"status": "waiting"}
         status = row["status"]
-        if status == "starting":
-            return {"status": "starting", "percent": 0}
-        if status == "converting":
-            return {"status": "converting", "percent": 99}
+        if status == "starting": return {"status": "starting", "percent": 0}
+        if status == "converting": return {"status": "converting", "percent": 99}
         return json.loads(row["data"])
-
 
 @app.post("/api/send_telegram")
 async def send_to_telegram(request: Request):
@@ -1023,7 +610,7 @@ async def send_to_telegram(request: Request):
                 duration = 0
             thumb = str(form.get("thumb", ""))
             file_url = str(form.get("file_url", ""))
-
+            
             uploaded_file = form.get("file")
             if uploaded_file and hasattr(uploaded_file, "filename") and uploaded_file.filename:
                 ext = ".mp3" if is_audio else ".mp4"
@@ -1039,9 +626,7 @@ async def send_to_telegram(request: Request):
 
         if (not file_path or not file_path.exists()) and file_url:
             job_prefix = file_url.split("/")[-1].split(".")[0]
-            matching_files = [
-                f for f in WEB_DIR.glob(f"{job_prefix}.*") if not f.name.endswith(".part")
-            ]
+            matching_files = [f for f in WEB_DIR.glob(f"{job_prefix}.*") if not f.name.endswith(".part")]
             if matching_files:
                 file_path = matching_files[0]
 
@@ -1052,26 +637,16 @@ async def send_to_telegram(request: Request):
             return {"success": False, "error": "توكن البوت غير مفعل بالخلفية."}
 
         if file_path.stat().st_size / (1024 * 1024) > 49.5:
-            if temp_file_created:
-                file_path.unlink(missing_ok=True)
+            if temp_file_created: file_path.unlink(missing_ok=True)
             return {"success": False, "error": "حجم الملف يتجاوز 50 ميجابايت."}
 
         # استخراج الوقت الفعلي الدقيق باستخدام ffprobe وتجاهل الأخطاء
         final_duration = 0
         try:
-            cmd_dur = [
-                "ffprobe",
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-                str(file_path),
-            ]
+            cmd_dur = ['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', str(file_path)]
             res_dur = subprocess.run(cmd_dur, capture_output=True, text=True)
             output_val = res_dur.stdout.strip()
-            if output_val and output_val != "N/A":
+            if output_val and output_val != 'N/A':
                 final_duration = int(float(output_val))
         except Exception:
             pass
@@ -1081,71 +656,45 @@ async def send_to_telegram(request: Request):
 
         api_method = "sendAudio" if is_audio else "sendVideo"
         telegram_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{api_method}"
-
+        
         time_str = f"{final_duration // 60:02d}:{final_duration % 60:02d}"
         if final_duration > 0:
-            caption = (
-                f'- @P1ay_Z0ne_Bot , '
-                f'<a href="https://t.me/MusicPlayZoneBot">{time_str}</a>'
-            )
+            caption = f'- @P1ay_Z0ne_Bot , <a href="https://t.me/MusicPlayZoneBot">{time_str}</a>'
         else:
             caption = "- @P1ay_Z0ne_Bot"
-
+        
         share_bot_url = "https://t.me/MusicPlayZoneBot"
-        share_text = (
-            "📥 حمّل أي فيديو أو أغنية MP3 في ثوانٍ!\n"
-            "⚡ بوت سريع، مجاني وبأعلى جودة.\n"
-            "👇 جرّبه الآن:"
-        )
-        full_share_url = (
-            f"https://t.me/share/url?url={quote(share_bot_url)}"
-            f"&text={quote(share_text)}"
-        )
+        share_text = "📥 حمّل أي فيديو أو أغنية MP3 في ثوانٍ!\n⚡ بوت سريع، مجاني وبأعلى جودة.\n👇 جرّبه الآن:"
+        full_share_url = f"https://t.me/share/url?url={quote(share_bot_url)}&text={quote(share_text)}"
 
         reply_markup = {
             "inline_keyboard": [
                 [{"text": "🌟 أعجبك البوت؟ شاركه", "url": full_share_url}]
             ]
         }
-
+        
         data_payload = {
-            "chat_id": chat_id,
-            "caption": caption,
-            "parse_mode": "HTML",
-            "reply_markup": json.dumps(reply_markup),
+            'chat_id': chat_id,
+            'caption': caption,
+            'parse_mode': 'HTML',
+            'reply_markup': json.dumps(reply_markup)
         }
-
+        
         # إرسال البيانات بشكل صحيح (عدم إرسال duration إذا كان صفر)
         if is_audio:
-            data_payload.update({"title": title, "performer": performer})
+            data_payload.update({'title': title, 'performer': performer})
             if final_duration > 0:
-                data_payload["duration"] = final_duration
+                data_payload['duration'] = final_duration
         else:
-            data_payload.update({"supports_streaming": True})
+            data_payload.update({'supports_streaming': True})
             if final_duration > 0:
-                data_payload["duration"] = final_duration
-
+                data_payload['duration'] = final_duration
+                
             try:
-                cmd = [
-                    "ffprobe",
-                    "-v",
-                    "error",
-                    "-select_streams",
-                    "v:0",
-                    "-show_entries",
-                    "stream=width,height",
-                    "-of",
-                    "json",
-                    str(file_path),
-                ]
+                cmd = ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'json', str(file_path)]
                 res = subprocess.run(cmd, capture_output=True, text=True)
                 probe_data = json.loads(res.stdout)
-                data_payload.update(
-                    {
-                        "width": probe_data["streams"][0]["width"],
-                        "height": probe_data["streams"][0]["height"],
-                    }
-                )
+                data_payload.update({'width': probe_data['streams'][0]['width'], 'height': probe_data['streams'][0]['height']})
             except Exception:
                 pass
 
@@ -1153,53 +702,36 @@ async def send_to_telegram(request: Request):
         safe_title = re.sub(r'[\\/*?:"<>|]', "", title).strip()
         if not safe_title:
             safe_title = "PlayZone_Media"
-
-        file_extension = file_path.suffix if file_path.suffix else (".mp3" if is_audio else ".mp4")
+        
+        file_extension = file_path.suffix if file_path.suffix else ('.mp3' if is_audio else '.mp4')
         display_filename = f"{safe_title}{file_extension}"
 
-        with open(file_path, "rb") as f_media:
-            files_payload = {
-                "audio" if is_audio else "video": (display_filename, f_media)
-            }
-
+        with open(file_path, 'rb') as f_media:
+            files_payload = {'audio' if is_audio else 'video': (display_filename, f_media)}
+            
             if thumb and is_audio:
                 try:
                     t_res = requests.get(thumb, timeout=4)
-                    if t_res.status_code == 200:
-                        files_payload["thumb"] = (
-                            "thumb.jpg",
-                            t_res.content,
-                            "image/jpeg",
-                        )
+                    if t_res.status_code == 200: files_payload['thumb'] = ('thumb.jpg', t_res.content, 'image/jpeg')
                 except Exception:
                     pass
-
-            response = requests.post(
-                telegram_url,
-                data=data_payload,
-                files=files_payload,
-                timeout=120,
-            )
+                    
+            response = requests.post(telegram_url, data=data_payload, files=files_payload, timeout=120)
             res_data = response.json()
-
+        
         if temp_file_created:
             file_path.unlink(missing_ok=True)
 
-        if response.status_code == 200 and res_data.get("ok"):
+        if response.status_code == 200 and res_data.get("ok"): 
             return {"success": True}
-        return {
-            "success": False,
-            "error": res_data.get("description", "تأكد من بدء المحادثة مع البوت أولاً."),
-        }
-
-    except Exception as e:
+        return {"success": False, "error": res_data.get("description", "تأكد من بدء المحادثة مع البوت أولاً.")}
+        
+    except Exception as e: 
         if temp_file_created and file_path and file_path.exists():
             file_path.unlink(missing_ok=True)
         return {"success": False, "error": str(e)}
 
-
 if __name__ == "__main__":
     import uvicorn
-
     port = int(os.getenv("PORT", 8000))
     uvicorn.run("web_app:app", host="0.0.0.0", port=port)
