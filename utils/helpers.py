@@ -117,25 +117,32 @@ def trim_old_pending_requests(context: ContextTypes.DEFAULT_TYPE, max_items: int
         items = sorted(pending.items(), key=lambda kv: kv[1].get("created_at", 0), reverse=True)
         context.user_data["pending_requests"] = dict(items[:max_items])
 
-def cookie_file_is_usable(path: Path) -> bool:
+def cookie_file_is_usable(path: Path, domain_filter: str | None = None) -> bool:
     try:
-        if not path.exists() or path.stat().st_size <= 0: return False
+        if not path.exists() or path.stat().st_size <= 0:
+            return False
         now = int(time.time())
-        has_valid_cookie = False
+        target = (domain_filter or "").strip().lower()
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
                 line = line.strip()
-                if not line or line.startswith("#"): continue
+                if not line or line.startswith("#"):
+                    continue
                 parts = line.split("\t")
-                if len(parts) < 7: continue
+                if len(parts) < 7:
+                    continue
                 domain, _, _, _, expires, name, value = parts[:7]
-                try: exp = int(expires)
-                except Exception: exp = 0
+                if target and target not in domain.lower():
+                    continue
+                try:
+                    exp = int(expires)
+                except Exception:
+                    exp = 0
                 if value.strip() and (exp == 0 or exp > now):
-                    has_valid_cookie = True
-                    break
-        return has_valid_cookie
-    except Exception: return False
+                    return True
+        return False
+    except Exception:
+        return False
 
 def _cleanup_old_downloads_sync():
     now = time.time()
