@@ -18,5 +18,5 @@ WORKDIR /app
 COPY . .
 RUN pip install --no-cache-dir -U -r requirements.txt
 
-# أمر تشغيل البوت والموقع معاً
-CMD sh -c "PORT=9999 python main.py & uvicorn web_app:app --host 0.0.0.0 --port ${PORT:-8080}"
+# تشغيل السيرفر الموحد (الموقع + Webhook البوت) في عملية واحدة
+CMD sh -c "exec uvicorn web_app:app --host 0.0.0.0 --port ${PORT:-8080}"
