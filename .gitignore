@@ -1,0 +1,9 @@
+cookies.txt
+.env
+downloads/
+data/
+*.db
+*.db-shm
+*.db-wal
+__pycache__/
+*.pyc
