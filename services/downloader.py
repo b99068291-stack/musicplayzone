@@ -1,3 +1,4 @@
+import os
 import uuid
 import shutil
 import logging
@@ -13,29 +14,76 @@ from locales.language import _t
 
 logger = logging.getLogger("PlayZoneEnterpriseBot")
 
-def get_ydl_options(job_dir: Path | None = None, progress_data: dict | None = None, mode: str = "video", resolution: str = "720"):
-    opts = {
-        "quiet": True, "no_warnings": True, "noplaylist": True, "playlist_items": "1",
-        "retries": 15, "fragment_retries": 15, "socket_timeout": 45, "cachedir": False,
-        "concurrent_fragment_downloads": 10, "no_check_certificate": True,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "ios", "tv"],
-                "player_skip": ["web", "mweb"]
-            }
-        },
-        "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Accept-Language": "en-US,en;q=0.9",
+_YT_FALLBACK_TRIGGERS = (
+    "sign in",
+    "not a bot",
+    "403",
+    "forbidden",
+    "cookie",
+    "po token",
+    "requested format is not available",
+)
+
+
+def _is_youtube_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return any(d in host for d in ("youtube.com", "youtu.be", "youtube-nocookie.com"))
+
+
+def _build_youtube_extractor_args(has_cookies: bool) -> dict:
+    # مع الكوكيز: نستخدم العملاء الداعمين للكوكيز فقط (android و ios لا يدعمانها في yt-dlp الحديث)
+    # بدون كوكيز: نستخدم العملاء الأكثر استقراراً ضد حظر PO Token و 403
+    clients = ["tv", "web_safari", "mweb", "web"] if has_cookies else ["android_vr", "tv", "web_safari", "mweb"]
+    return {
+        "youtube": {
+            "player_client": clients,
         }
     }
-    
+
+
+def get_ydl_options(
+    job_dir: Path | None = None,
+    progress_data: dict | None = None,
+    mode: str = "video",
+    resolution: str = "720",
+    use_cookies: bool = True,
+):
+    has_cookies = use_cookies and cookie_file_is_usable(COOKIES_FILE)
+
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "playlist_items": "1",
+        "retries": 10,
+        "fragment_retries": 10,
+        "extractor_retries": 5,
+        "file_access_retries": 5,
+        "socket_timeout": 30,
+        "cachedir": False,
+        "concurrent_fragment_downloads": 4,
+        "nocheckcertificate": True,
+        "geo_bypass": True,
+        "js_runtimes": {"deno": {}, "node": {}},
+        "remote_components": ["ejs:github"],
+        "extractor_args": _build_youtube_extractor_args(has_cookies),
+        "http_headers": {
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    }
+
+    proxy_url = os.getenv("PROXY_URL", "").strip()
+    if proxy_url:
+        opts["proxy"] = proxy_url
+    else:
+        # إجبار الاتصال عبر IPv4 لتجنب حظر نطاقات IPv6 في السيرفرات السحابية
+        opts["source_address"] = "0.0.0.0"
+
     if mode == "audio":
         opts["format"] = "bestaudio/best"
     else:
-        from core.config import LOCAL_API_URL
         max_fs = "50M" if not LOCAL_API_URL else "2000M"
-        
+
         # الاعتماد كلياً على ترميز H.264 (avc1) المدعوم من تيليجرام وآيفون لتجنب مشكلة تشغيل الصوت دون الصورة
         if resolution == "best":
             opts["format"] = (
@@ -49,55 +97,80 @@ def get_ydl_options(job_dir: Path | None = None, progress_data: dict | None = No
                 f"best[ext=mp4][height<={resolution}][filesize<?{max_fs}]/"
                 f"best"
             )
-            
+
         opts["merge_output_format"] = "mp4"
         opts["postprocessor_args"] = {"ffmpeg": ["-c:a", "aac", "-b:a", "320k"]}
 
-    from core.config import COOKIES_FILE
-    from utils.helpers import cookie_file_is_usable
-    if cookie_file_is_usable(COOKIES_FILE):
+    if has_cookies:
         opts["cookiefile"] = str(COOKIES_FILE)
-    if job_dir: opts["outtmpl"] = str(job_dir / "playzone_stream.%(ext)s")
-    if progress_data is not None: opts["progress_hooks"] = [download_hook(progress_data)]
+    if job_dir:
+        opts["outtmpl"] = str(job_dir / "playzone_stream.%(ext)s")
+    if progress_data is not None:
+        opts["progress_hooks"] = [download_hook(progress_data)]
     return opts
 
+
+def _should_retry_without_cookies(url: str, err: Exception, used_cookies: bool) -> bool:
+    if not used_cookies or not _is_youtube_url(url):
+        return False
+    msg = str(err).lower()
+    return any(trigger in msg for trigger in _YT_FALLBACK_TRIGGERS)
+
+
 def extract_metadata(url: str):
-    opts = get_ydl_options(mode="video")
+    opts = get_ydl_options(mode="video", use_cookies=True)
     opts["skip_download"] = True
     opts["extract_flat"] = False
-    opts.pop("format", None) 
-    
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        return ydl.extract_info(url, download=False)
+    opts.pop("format", None)
+    used_cookies = "cookiefile" in opts
+
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=False)
+    except Exception as e:
+        if _should_retry_without_cookies(url, e, used_cookies):
+            logger.warning(f"Metadata failed with cookies, retrying without cookies: {e}")
+            fallback_opts = get_ydl_options(mode="video", use_cookies=False)
+            fallback_opts["skip_download"] = True
+            fallback_opts["extract_flat"] = False
+            fallback_opts.pop("format", None)
+            with yt_dlp.YoutubeDL(fallback_opts) as ydl:
+                return ydl.extract_info(url, download=False)
+        raise
+
 
 def search_youtube(query: str, limit: int = 30):
     opts = {
-        "quiet": True, 
-        "extract_flat": True, 
-        "no_warnings": True, 
+        "quiet": True,
+        "extract_flat": True,
+        "no_warnings": True,
         "ignoreerrors": True,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "ios", "tv"],
-                "player_skip": ["web", "mweb"]
-            }
-        }
+        "nocheckcertificate": True,
+        "socket_timeout": 20,
     }
+    proxy_url = os.getenv("PROXY_URL", "").strip()
+    if proxy_url:
+        opts["proxy"] = proxy_url
+    else:
+        opts["source_address"] = "0.0.0.0"
+
     if cookie_file_is_usable(COOKIES_FILE):
         opts["cookiefile"] = str(COOKIES_FILE)
+
     combined_entries = []
     seen_ids = set()
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             res = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
-            entries = res.get('entries', []) if res else []
+            entries = res.get("entries", []) if res else []
         for entry in entries:
-            if entry and entry.get('id') and entry['id'] not in seen_ids:
+            if entry and entry.get("id") and entry["id"] not in seen_ids:
                 combined_entries.append(entry)
-                seen_ids.add(entry['id'])
+                seen_ids.add(entry["id"])
     except Exception as e:
         logger.warning(f"Engine ytsearch failed: {e}")
     return {"entries": combined_entries}
+
 
 def download_hook(progress_data: dict):
     def hook(d):
@@ -108,12 +181,25 @@ def download_hook(progress_data: dict):
             speed = d.get("speed") or 0
             if total:
                 percent = downloaded / total * 100
-                progress_data["text"] = _t("msg_dl_progress", lang, bar=make_progress_bar(percent), percent=f"{percent:.1f}", downloaded=format_size(downloaded, lang), total=format_size(total, lang), speed=format_size(speed, lang))
+                progress_data["text"] = _t(
+                    "msg_dl_progress",
+                    lang,
+                    bar=make_progress_bar(percent),
+                    percent=f"{percent:.1f}",
+                    downloaded=format_size(downloaded, lang),
+                    total=format_size(total, lang),
+                    speed=format_size(speed, lang),
+                )
             else:
-                progress_data["text"] = _t("msg_dl_progress_no_total", lang, downloaded=format_size(downloaded, lang))
+                progress_data["text"] = _t(
+                    "msg_dl_progress_no_total",
+                    lang,
+                    downloaded=format_size(downloaded, lang),
+                )
         elif d.get("status") == "finished":
             progress_data["text"] = _t("msg_dl_finished", lang)
     return hook
+
 
 async def run_progress_updates(message, progress_data: dict, stop_event: asyncio.Event):
     from handlers.admin import edit_message_smart
@@ -124,46 +210,74 @@ async def run_progress_updates(message, progress_data: dict, stop_event: asyncio
             try:
                 await edit_message_smart(message, text, reply_markup=None)
                 last_text = text
-            except Exception: pass
+            except Exception:
+                pass
         await asyncio.sleep(PROGRESS_UPDATE_SECONDS)
 
+
 def execute_download(url: str, mode: str, job_dir: Path, progress_data: dict, resolution: str = "720"):
-    opts = get_ydl_options(job_dir, progress_data, mode, resolution)
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        return ydl.extract_info(url, download=True)
+    opts = get_ydl_options(job_dir, progress_data, mode, resolution, use_cookies=True)
+    used_cookies = "cookiefile" in opts
+
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=True)
+    except Exception as e:
+        if _should_retry_without_cookies(url, e, used_cookies):
+            logger.warning(f"Download failed with cookies, retrying without cookies: {e}")
+            fallback_opts = get_ydl_options(job_dir, progress_data, mode, resolution, use_cookies=False)
+            with yt_dlp.YoutubeDL(fallback_opts) as ydl:
+                return ydl.extract_info(url, download=True)
+        logger.error(f"Download failed for {url}: {e}")
+        raise
+
 
 def download_thumbnail_safely(thumb_url: str, output_path: Path) -> Path | None:
     from utils.helpers import is_public_host
     try:
-        if not thumb_url or not is_public_host(urlparse(thumb_url).hostname or ""): return None
-        req = urllib.request.Request(thumb_url, headers={"User-Agent": "Mozilla/5.0"})
+        if not thumb_url or not is_public_host(urlparse(thumb_url).hostname or ""):
+            return None
+        req = urllib.request.Request(
+            thumb_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+            },
+        )
         with urllib.request.urlopen(req, timeout=6) as response:
             data = response.read(2 * 1024 * 1024 + 1)
-        if len(data) > 2 * 1024 * 1024: return None
+        if len(data) > 2 * 1024 * 1024:
+            return None
         output_path.write_bytes(data)
         return output_path if output_path.exists() else None
-    except Exception: return None
+    except Exception:
+        return None
+
+
+def _run_health_probe():
+    opts = get_ydl_options(mode="video", use_cookies=True)
+    opts["skip_download"] = True
+    opts["extract_flat"] = False
+    opts.pop("format", None)
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info("https://www.youtube.com/watch?v=BaW_jenozKc", download=False)
+
 
 async def youtube_health_monitor(app: Application):
+    loop = asyncio.get_running_loop()
     while True:
         await asyncio.sleep(6 * 3600)
         try:
             if not cookie_file_is_usable(COOKIES_FILE):
-                await alert_admins_live(app.bot, "⚠️ <b>تنبيه من السيرفر:</b>\nملف `cookies.txt` غير صالح أو انتهت صلاحيته. يرجى تجديده عبر الأمر /setcookie لمنع توقف التحميل.")
+                await alert_admins_live(
+                    app.bot,
+                    "⚠️ <b>تنبيه من السيرفر:</b>\nملف `cookies.txt` غير صالح أو انتهت صلاحيته. يرجى تجديده عبر الأمر /setcookie لمنع توقف التحميل.",
+                )
                 continue
-            opts = {
-                "quiet": True, 
-                "extract_flat": True, 
-                "cookiefile": str(COOKIES_FILE),
-                "extractor_args": {
-                    "youtube": {
-                        "player_client": ["android", "ios", "tv"],
-                        "player_skip": ["web", "mweb"]
-                    }
-                }
-            }
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.extract_info("https://www.youtube.com/watch?v=BaW_jenozKc", download=False)
+            await loop.run_in_executor(EXECUTOR, _run_health_probe)
         except Exception as e:
-            if "Sign in" in str(e) or "cookie" in str(e).lower():
-                await alert_admins_live(app.bot, "⚠️ <b>تنبيه من السيرفر:</b>\nيوتيوب يطلب تسجيل الدخول. ملف الكوكيز الحالي محظور.")
+            err_msg = str(e).lower()
+            if "sign in" in err_msg or "cookie" in err_msg or "not a bot" in err_msg:
+                await alert_admins_live(
+                    app.bot,
+                    "⚠️ <b>تنبيه من السيرفر:</b>\nيوتيوب يطلب تسجيل الدخول. ملف الكوكيز الحالي محظور.",
+                )
