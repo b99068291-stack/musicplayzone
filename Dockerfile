@@ -5,9 +5,9 @@ FROM python:3.13-slim
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 
-# تحديث النظام وتثبيت FFmpeg و aria2 و Node.js (لمحرك yt-dlp EJS)
+# تحديث النظام وتثبيت FFmpeg والأدوات المساعدة بشكل إجباري
 RUN apt-get update && \
-    apt-get install -y ffmpeg aria2 nodejs && \
+    apt-get install -y ffmpeg aria2 && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
@@ -18,5 +18,5 @@ WORKDIR /app
 COPY . .
 RUN pip install --no-cache-dir -U -r requirements.txt
 
-# تشغيل السيرفر الموحد (الموقع + Webhook البوت) في عملية واحدة
-CMD sh -c "exec uvicorn web_app:app --host 0.0.0.0 --port ${PORT:-8080}"
+# أمر تشغيل البوت والموقع معاً
+CMD sh -c "PORT=9999 python main.py & uvicorn web_app:app --host 0.0.0.0 --port ${PORT:-8080}"
