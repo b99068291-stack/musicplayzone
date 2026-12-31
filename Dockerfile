@@ -21,5 +21,5 @@ WORKDIR /app
 COPY . .
 RUN pip install --no-cache-dir -U -r requirements.txt
 
-# أمر تشغيل البوت والموقع معاً مع إنهاء نظيف للعمليتين لمنع خطأ Conflict
-CMD sh -c 'trap "kill 0" TERM INT; PORT=9999 python main.py & uvicorn web_app:app --host 0.0.0.0 --port ${PORT:-8080} & wait'
+# أمر تشغيل البوت والموقع معاً
+CMD sh -c "PORT=9999 python main.py & uvicorn web_app:app --host 0.0.0.0 --port ${PORT:-8080}"
