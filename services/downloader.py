@@ -29,7 +29,6 @@ _YT_FALLBACK_TRIGGERS = (
     "requested format is not available",
 )
 
-# تخطي الكوكيز المرفوضة مؤقتاً لمنع التأخير المزدوج، مع إعادة التفعيل فوراً عند رفع ملف جديد
 _BAD_COOKIE_STATE = {"mtime": 0.0, "until": 0.0}
 
 
@@ -43,9 +42,9 @@ def bootstrap_cookies_from_env():
         if decoded.strip():
             COOKIES_FILE.parent.mkdir(parents=True, exist_ok=True)
             COOKIES_FILE.write_text(decoded, encoding="utf-8")
-            logger.info("✅ تم تحميل cookies.txt من المتغير البيئي YOUTUBE_COOKIES_B64 بنجاح.")
+            print("✅ تم تحميل cookies.txt من المتغير البيئي YOUTUBE_COOKIES_B64 بنجاح.", flush=True)
     except Exception as e:
-        logger.warning(f"فشل فك تشفير YOUTUBE_COOKIES_B64: {e}")
+        print(f"⚠️ فشل فك تشفير YOUTUBE_COOKIES_B64: {e}", flush=True)
 
 
 bootstrap_cookies_from_env()
@@ -77,14 +76,9 @@ def _mark_cookies_temporarily_bad(cooldown_seconds: int = 300):
         pass
 
 
-def _build_youtube_extractor_args(has_cookies: bool) -> dict:
-    # إزالة web_safari (HLS البطيء) والاكتفاء بالعملاء السريعين
-    clients = ["tv", "web"] if has_cookies else ["android_vr", "tv", "web"]
-    args = {
-        "youtube": {
-            "player_client": clients,
-        }
-    }
+def _build_extractor_args() -> dict:
+    # ترك player_client للافتراضي المحدّث داخل yt-dlp تلقائياً (أكثر استقراراً في 2026-2027)
+    args = {}
     pot_url = os.getenv("POT_PROVIDER_URL", "").strip()
     if pot_url:
         args["youtubepot-bgutilhttp"] = {"base_url": [pot_url]}
@@ -119,11 +113,14 @@ def get_ydl_options(
         "geo_bypass": True,
         "js_runtimes": {"deno": {}, "node": {}},
         "remote_components": ["ejs:github"],
-        "extractor_args": _build_youtube_extractor_args(has_cookies),
         "http_headers": {
             "Accept-Language": "en-US,en;q=0.9",
         },
     }
+
+    extractor_args = _build_extractor_args()
+    if extractor_args:
+        opts["extractor_args"] = extractor_args
 
     proxy_url = os.getenv("PROXY_URL", "").strip()
     if proxy_url:
