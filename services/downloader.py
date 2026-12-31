@@ -1,5 +1,4 @@
 import os
-import shutil
 import logging
 import asyncio
 import urllib.request
@@ -84,8 +83,8 @@ def get_ydl_options(
         "socket_timeout": 30,
         "cachedir": _ensure_cache_dir(),
         "updatetime": False,
-        "concurrent_fragment_downloads": 16,
-        "buffersize": 1024 * 1024,
+        "concurrent_fragment_downloads": 8,
+        "buffersize": 65536,
         "nocheckcertificate": True,
         "geo_bypass": True,
         "js_runtimes": {"deno": {}, "node": {}},
@@ -105,22 +104,6 @@ def get_ydl_options(
     else:
         # إجبار الاتصال عبر IPv4 لتجنب حظر نطاقات IPv6 في السيرفرات السحابية
         opts["source_address"] = "0.0.0.0"
-
-    # تفعيل aria2c (16 اتصالاً متوازياً) لتسريع التحميل بشكل كبير
-    # يُعطَّل تلقائياً فقط إذا كان البروكسي من نوع socks لأن aria2c لا يدعم socks
-    if shutil.which("aria2c") and not proxy_url.lower().startswith("socks"):
-        aria2_args = [
-            "-x", "16",
-            "-s", "16",
-            "-k", "1M",
-            "--file-allocation=none",
-            "--max-connection-per-server=16",
-            "--min-split-size=1M",
-        ]
-        if proxy_url:
-            aria2_args.extend(["--all-proxy", proxy_url])
-        opts["external_downloader"] = {"default": "aria2c"}
-        opts["external_downloader_args"] = {"aria2c": aria2_args}
 
     if max_fs_override:
         max_fs = max_fs_override
@@ -218,8 +201,6 @@ def extract_metadata(url: str):
     opts.pop("format", None)
     opts.pop("merge_output_format", None)
     opts.pop("postprocessor_args", None)
-    opts.pop("external_downloader", None)
-    opts.pop("external_downloader_args", None)
     used_cookies = "cookiefile" in opts
 
     try:
@@ -236,8 +217,6 @@ def extract_metadata(url: str):
         fallback_opts.pop("format", None)
         fallback_opts.pop("merge_output_format", None)
         fallback_opts.pop("postprocessor_args", None)
-        fallback_opts.pop("external_downloader", None)
-        fallback_opts.pop("external_downloader_args", None)
         with yt_dlp.YoutubeDL(fallback_opts) as ydl:
             return ydl.extract_info(url, download=False)
 
@@ -427,8 +406,6 @@ def _run_health_probe():
     opts.pop("format", None)
     opts.pop("merge_output_format", None)
     opts.pop("postprocessor_args", None)
-    opts.pop("external_downloader", None)
-    opts.pop("external_downloader_args", None)
     with yt_dlp.YoutubeDL(opts) as ydl:
         return ydl.extract_info(url, download=False)
 
