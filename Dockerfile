@@ -5,9 +5,12 @@ FROM python:3.13-slim
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 
+# نسخ محرك Deno اللازم لفك تشفير روابط يوتيوب في yt-dlp الحديث
+COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+
 # تحديث النظام وتثبيت FFmpeg والأدوات المساعدة بشكل إجباري
 RUN apt-get update && \
-    apt-get install -y ffmpeg aria2 && \
+    apt-get install -y --no-install-recommends ffmpeg aria2 ca-certificates && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
