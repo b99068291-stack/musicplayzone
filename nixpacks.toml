@@ -1,5 +1,7 @@
 [phases.setup]
-nixPkgs = ["python313", "ffmpeg", "aria2"]
+nixPkgs = ["python313", "ffmpeg", "aria2", "deno"]
 
 [start]
 cmd = "python main.py"
+# إذا كنت تشغّل البوت والموقع معاً عبر Nixpacks استبدل السطر أعلاه بالتالي:
+# cmd = "sh -c 'PORT=9999 python main.py & uvicorn web_app:app --host 0.0.0.0 --port ${PORT:-8080}'"
